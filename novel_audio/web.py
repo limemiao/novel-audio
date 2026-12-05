@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import queue
 import re
 import socket
@@ -21,13 +22,19 @@ from urllib.request import urlopen
 from xml.etree import ElementTree as ET
 
 from .books import Book, Chapter, archive_path, local, read_book, scan_library
-from .converter import convert_book, slug, write_json
+from .converter import CONCURRENCY_CHOICES, Paused, chapter_lock, convert_book, slug, validate_concurrency, write_json
 from .engines import Cancelled, EdgeEngine, SystemEngine, system_voices
 from .settings import load_settings
 from .voices import load_catalog, refresh_catalog
 
 STATIC = Path(__file__).with_name("web_static")
 MAX_UPLOAD = 64 * 1024 * 1024
+ACTIVE_JOB_STATES = {"queued", "running", "pausing", "cancelling"}
+RESUMABLE_JOB_STATES = {"paused", "cancelled", "failed"}
+
+
+class DuplicateJob(ValueError):
+    pass
 
 
 def identifier(path: Path) -> str:
@@ -72,16 +79,18 @@ class Workbench:
         self.voice_catalog = load_catalog(self.assets)
         self.paths: dict[str, Path] = {}
         self.jobs: list[dict] = []
-        self.cancels: dict[str, threading.Event] = {}
+        self.runs: dict[str, tuple[threading.Event, threading.Event]] = {}
         self.queue = queue.Queue()
-        self.audio_paths: dict[str, Path] = {}
         self.closed = False
         self.state_path = self.assets / "web-jobs.json"
         try:
             self.jobs = json.loads(self.state_path.read_text(encoding="utf-8"))
             for job in self.jobs:
-                if job["status"] in {"queued", "running", "cancelling"}:
-                    job.update(status="cancelled", message="服务已重启；重新提交相同设置可继续已保存的分段。")
+                job.setdefault("concurrency", 1)
+                if job["status"] in {"queued", "running", "pausing"}:
+                    job.update(status="paused", message="服务已重启，可以继续制作。")
+                elif job["status"] == "cancelling":
+                    job.update(status="cancelled", message="服务已重启，已保存的分段可以复用。")
         except (OSError, ValueError, TypeError, KeyError):
             self.jobs = []
         self.voices_error = ""
@@ -93,9 +102,9 @@ class Workbench:
         self.worker = threading.Thread(target=self.work, daemon=True, name="novel-audio-worker")
         self.worker.start()
 
-    def save_jobs(self):
+    def save_jobs(self, jobs=None):
         self.assets.mkdir(parents=True, exist_ok=True)
-        write_json(self.state_path, self.jobs)
+        write_json(self.state_path, self.jobs if jobs is None else jobs)
 
     def refresh(self):
         paths = scan_library(self.library)
@@ -138,7 +147,7 @@ class Workbench:
     def config(self):
         default = next((v for v in self.voices if "Chinese" in v), self.voices[0] if self.voices else "")
         catalog = self.voice_catalog
-        return {"library": str(self.library), "output": str(self.assets / "output"), "system_voices": [{"id": v, "label": "慧慧 · 普通话" if "Huihui" in v else "Haruka · 日语" if "Haruka" in v else "Zira · 英语" if "Zira" in v else v} for v in self.voices], "default_voice": default, "edge_voices": catalog["voices"], "voice_catalog": {"updated_at": catalog["updated_at"], "source": catalog["source"]}, "edge_available": importlib.util.find_spec("edge_tts") is not None, "voice_error": self.voices_error}
+        return {"library": str(self.library), "output": str(self.assets / "output"), "system_voices": [{"id": v, "label": "慧慧 · 普通话" if "Huihui" in v else "Haruka · 日语" if "Haruka" in v else "Zira · 英语" if "Zira" in v else v} for v in self.voices], "default_voice": default, "edge_voices": catalog["voices"], "voice_catalog": {"updated_at": catalog["updated_at"], "source": catalog["source"]}, "edge_available": importlib.util.find_spec("edge_tts") is not None, "voice_error": self.voices_error, "concurrency_choices": CONCURRENCY_CHOICES}
 
     def refresh_voices(self):
         if not self.catalog_lock.acquire(blocking=False):
@@ -152,26 +161,97 @@ class Workbench:
         finally:
             self.catalog_lock.release()
 
-    def audio_data(self):
-        entries, paths = [], {}
+    def published_audio(self):
+        assets = self.assets.resolve()
         for kind in ("output", "preview"):
-            root = self.assets / kind
-            if not root.exists():
+            root = assets / kind
+            if not root.is_dir() or root.resolve() != root:
                 continue
             for path in root.rglob("*.mp3"):
-                if ".chunks" in path.parts or path.name.endswith(".partial.mp3"):
+                relative = path.relative_to(root)
+                if ".chunks" in relative.parts or path.name.endswith(".partial.mp3"):
                     continue
-                key = identifier(path)
-                stat = path.stat()
-                paths[key] = path
-                entries.append({"id": key, "title": path.stem, "book": re.sub(r"-[0-9a-f]{8}$", "", path.relative_to(root).parts[0]), "kind": kind, "size": stat.st_size, "modified": stat.st_mtime, "url": f"/api/audio/{key}"})
+                if path.resolve() != path or not path.is_file():
+                    continue
+                yield kind, path, relative
+
+    def audio_data(self):
         with self.lock:
-            self.audio_paths = paths
+            sources = {key[:8]: path.stem for key, path in self.paths.items()}
+            books, outputs = {}, {}
+            for job in self.jobs:
+                books.setdefault(job["book_id"][:8], job["title"])
+                for output in job["outputs"]:
+                    outputs.setdefault(output, job)
+        entries = []
+        for kind, path, relative in self.published_audio():
+            key = identifier(path)
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            folder = relative.parts[0] if len(relative.parts) > 1 else "其他音频"
+            match = re.fullmatch(r"(.+)-([0-9a-f]{8})", folder)
+            job = outputs.get(key)
+            book = folder
+            if match:
+                label, source = match.groups()
+                title = books.get(source) or sources.get(source, "")
+                book = title if title and slug(title) == label else label
+            if job:
+                book = job["title"]
+            entries.append({"id": key, "title": path.stem, "book": book, "voice": job["voice"] if job else "", "kind": kind, "size": stat.st_size, "modified": stat.st_mtime, "url": f"/api/audio/{key}"})
         return sorted(entries, key=lambda item: item["modified"], reverse=True)
+
+    def audio_for(self, key):
+        for _, path, _ in self.published_audio():
+            if identifier(path) == key:
+                return path
+        raise FileNotFoundError("音频不存在")
+
+    def delete_audio(self, key):
+        path = self.audio_for(key)
+        try:
+            with chapter_lock(path.parent):
+                path.unlink()
+        except FileNotFoundError as exc:
+            raise FileNotFoundError("音频不存在") from exc
+        except PermissionError as exc:
+            raise ValueError("音频文件无法删除。请先关闭正在播放或下载此文件的程序，再重试。") from exc
+        return {"deleted": key}
+
+    def delete_job(self, key):
+        with self.lock:
+            job = self.job_for(key)
+            if job["status"] in ACTIVE_JOB_STATES:
+                raise ValueError("请先停止任务，再删除记录")
+            remaining = [j for j in self.jobs if j["id"] != key]
+            self.save_jobs(remaining)
+            self.jobs = remaining
+        return {"deleted": key}
 
     def job_data(self):
         with self.lock:
             return json.loads(json.dumps(self.jobs))
+
+    def job_for(self, key):
+        job = next((j for j in self.jobs if j["id"] == key), None)
+        if job is None:
+            raise FileNotFoundError("任务不存在")
+        return job
+
+    def check_queue_capacity(self):
+        if sum(j["status"] in ACTIVE_JOB_STATES for j in self.jobs) >= 20:
+            raise ValueError("队列已满，请等待当前任务完成")
+
+    def enqueue(self, job, book):
+        run = (threading.Event(), threading.Event())
+        self.runs[job["id"]] = run
+        self.queue.put((job, book, run))
+
+    def update_job(self, job, **changes):
+        self.save_jobs([j | changes if j is job else j for j in self.jobs])
+        job.update(changes)
 
     def submit(self, data):
         book_id = data.get("book_id")
@@ -182,7 +262,9 @@ class Workbench:
         rate = data.get("rate", 0)
         if type(rate) is not int or not -50 <= rate <= 100:
             raise ValueError("语速应在 -50 到 100 之间")
+        concurrency = validate_concurrency(data.get("concurrency", 1))
         name, voice = data.get("engine"), data.get("voice")
+        preview = bool(data.get("preview", False))
         if name == "system" and voice in self.voices:
             pass
         elif name == "edge" and voice in {v["id"] for v in self.voice_catalog["voices"]}:
@@ -191,25 +273,59 @@ class Workbench:
         else:
             raise ValueError("请选择有效语音")
         with self.lock:
-            if sum(j["status"] in {"queued", "running", "cancelling"} for j in self.jobs) >= 20:
-                raise ValueError("队列已满，请等待当前任务完成")
-            job = {"id": uuid.uuid4().hex, "book_id": book_id, "title": book.title, "chapters": sorted(set(indices)), "engine": name, "voice": voice, "rate": rate, "preview": bool(data.get("preview", False)), "status": "queued", "done": 0, "total": 0, "message": "等待转换", "created": time.time(), "outputs": []}
-            self.jobs.insert(0, job)
-            self.cancels[job["id"]] = threading.Event()
-            self.save_jobs()
-            self.queue.put((job, book))
+            if not preview and any(
+                not job["preview"] and (job["book_id"], job["engine"], job["voice"]) == (book_id, name, voice)
+                for job in self.jobs
+            ):
+                raise DuplicateJob(f"重复任务：《{book.title}》已用此音色创建制作任务。请到「制作任务」查看。")
+            self.check_queue_capacity()
+            job = {"id": uuid.uuid4().hex, "book_id": book_id, "title": book.title, "chapters": sorted(set(indices)), "engine": name, "voice": voice, "rate": rate, "concurrency": concurrency, "preview": preview, "status": "queued", "done": 0, "total": 0, "message": "等待转换", "created": time.time(), "outputs": []}
+            jobs = [job, *self.jobs]
+            self.save_jobs(jobs)
+            self.jobs = jobs
+            self.enqueue(job, book)
             return dict(job)
 
     def cancel_job(self, key):
         with self.lock:
-            job = next((j for j in self.jobs if j["id"] == key), None)
-            if job is None:
-                raise FileNotFoundError("任务不存在")
-            if job["status"] in {"queued", "running", "cancelling"}:
-                self.cancels[key].set()
-                job["status"] = "cancelled" if job["status"] == "queued" else "cancelling"
-                job["message"] = "已取消" if job["status"] == "cancelled" else "正在停止，保留已完成分段…"
-                self.save_jobs()
+            job = self.job_for(key)
+            if job["status"] == "queued":
+                self.update_job(job, status="cancelled", message="已取消")
+                self.runs.pop(key)
+            elif job["status"] in {"running", "pausing"}:
+                self.update_job(job, status="cancelling", message="正在停止，保留已完成分段…")
+                self.runs[key][0].set()
+            return dict(job)
+
+    def pause_job(self, key):
+        with self.lock:
+            job = self.job_for(key)
+            if job["status"] == "queued":
+                self.update_job(job, status="paused", message="已暂停，等待继续制作")
+                self.runs.pop(key)
+            elif job["status"] == "running":
+                self.update_job(job, status="pausing", message="正在保存当前分段…")
+                self.runs[key][1].set()
+            elif job["status"] not in {"pausing", "paused"}:
+                raise ValueError("只能暂停排队中或制作中的任务")
+            return dict(job)
+
+    def resume_job(self, key, data):
+        with self.lock:
+            job = self.job_for(key)
+            if job["status"] not in RESUMABLE_JOB_STATES:
+                raise ValueError("只有已暂停、已停止或未完成的任务可以继续制作")
+            concurrency = validate_concurrency(data.get("concurrency", job["concurrency"]))
+            book_id = job["book_id"]
+        book = self.book_for(book_id)
+        with self.lock:
+            if self.job_for(key)["status"] not in RESUMABLE_JOB_STATES:
+                raise ValueError("只有已暂停、已停止或未完成的任务可以继续制作")
+            if any(i >= len(book.chapters) for i in job["chapters"]):
+                raise ValueError("小说章节已变更，请重新选择章节")
+            self.check_queue_capacity()
+            self.update_job(job, concurrency=concurrency, status="queued", message="等待继续制作")
+            self.enqueue(job, book)
             return dict(job)
 
     def work(self):
@@ -217,15 +333,22 @@ class Workbench:
             item = self.queue.get()
             if item is None:
                 return
-            job, book = item
-            cancel = self.cancels[job["id"]]
-            if cancel.is_set():
-                continue
+            job, book, run = item
+            cancel, pause = run
             with self.lock:
+                if self.runs.get(job["id"]) is not run:
+                    continue
+                if cancel.is_set():
+                    self.runs.pop(job["id"], None)
+                    continue
                 job.update(status="running", message="准备合成…")
+
             def progress(done, total, message):
                 with self.lock:
-                    job.update(done=done, total=total, message=message)
+                    job.update(done=done, total=total)
+                    if job["status"] == "running":
+                        job["message"] = message
+
             try:
                 engine = SystemEngine(job["voice"], job["rate"]) if job["engine"] == "system" else EdgeEngine(job["voice"], job["rate"])
                 indices = job["chapters"]
@@ -233,24 +356,28 @@ class Workbench:
                     chapter = book.chapters[indices[0]]
                     book = Book(book.path, book.title, (Chapter("试听-" + chapter.title, chapter.text[:180]),))
                     indices = [0]
-                paths = convert_book(book, indices, engine, self.assets / ("preview" if job["preview"] else "output"), cancel, progress)
-                with self.lock:
-                    job.update(status="completed", message="试听已就绪" if job["preview"] else f"已生成 {len(paths)} 个章节", outputs=[identifier(p) for p in paths])
+                paths = convert_book(book, indices, engine, self.assets / ("preview" if job["preview"] else "output"),
+                                     cancel, progress, concurrency=job["concurrency"], pause=pause)
+                result = {"status": "completed", "message": "试听已就绪" if job["preview"] else f"已生成 {len(paths)} 个章节",
+                          "outputs": [identifier(p) for p in paths]}
+            except Paused:
+                result = {"status": "paused", "message": "已暂停，等待继续制作"}
             except Cancelled:
-                with self.lock:
-                    job.update(status="cancelled", message="已停止，重新提交相同设置可继续转换")
+                result = {"status": "cancelled", "message": "已停止，继续制作时可复用已保存的分段"}
             except Exception as exc:
-                with self.lock:
-                    job.update(status="failed", message=str(exc))
-            finally:
-                with self.lock:
-                    self.save_jobs()
+                result = {"status": "failed", "message": str(exc)}
+            with self.lock:
+                if result["status"] == "paused" and cancel.is_set():
+                    result = {"status": "cancelled", "message": "已停止，已完成分段已保留"}
+                self.runs.pop(job["id"], None)
+                job.update(result)
+                self.save_jobs()
 
     def shutdown(self):
         self.closed = True
         with self.lock:
-            for event in self.cancels.values():
-                event.set()
+            for cancel, _ in self.runs.values():
+                cancel.set()
         self.queue.put(None)
         self.worker.join(timeout=10)
 
@@ -345,16 +472,17 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(self.app.book_data(key))
         elif match := re.fullmatch(r"/api/audio/([a-f0-9]{20})", path):
-            self.app.audio_data()
-            target = self.app.audio_paths.get(match[1])
-            if target is None:
-                raise FileNotFoundError("音频不存在")
+            target = self.app.audio_for(match[1])
             self.stream_audio(target, "download" in urlsplit(self.path).query)
         else:
             raise FileNotFoundError("页面不存在")
 
     def stream_audio(self, path: Path, download=False):
-        size = path.stat().st_size
+        with path.open("rb") as stream:
+            self.send_audio(stream, path.name, download)
+
+    def send_audio(self, stream, filename, download):
+        size = os.fstat(stream.fileno()).st_size
         start, end, status = 0, size - 1, 200
         byte_range = self.headers.get("Range")
         if byte_range:
@@ -375,22 +503,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "audio/mpeg")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("Content-Disposition", f"{'attachment' if download else 'inline'}; filename*=UTF-8''{quote(path.name)}")
+        self.send_header("Content-Disposition", f"{'attachment' if download else 'inline'}; filename*=UTF-8''{quote(filename)}")
         self.send_header("X-Content-Type-Options", "nosniff")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
         if self.command == "HEAD":
             return
-        with path.open("rb") as stream:
-            stream.seek(start)
-            remaining = end - start + 1
-            while remaining:
-                chunk = stream.read(min(65536, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        stream.seek(start)
+        remaining = end - start + 1
+        while remaining:
+            chunk = stream.read(min(65536, remaining))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
 
     def do_POST(self):
         if not self.allowed(mutate=True):
@@ -428,11 +555,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(self.app.refresh_voices())
             elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{32})/cancel", path):
                 self.send_json(self.app.cancel_job(match[1]))
+            elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{32})/pause", path):
+                self.send_json(self.app.pause_job(match[1]))
+            elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{32})/resume", path):
+                self.send_json(self.app.resume_job(match[1], data))
+            elif match := re.fullmatch(r"/api/jobs/([a-f0-9]{32})/delete", path):
+                self.send_json(self.app.delete_job(match[1]))
+            elif match := re.fullmatch(r"/api/audio/([a-f0-9]{20})/delete", path):
+                self.send_json(self.app.delete_audio(match[1]))
             elif path == "/api/library/refresh":
                 self.app.refresh()
                 self.send_json(self.app.library_data())
             else:
                 raise FileNotFoundError("接口不存在")
+        except DuplicateJob as exc:
+            self.send_json({"error": str(exc)}, 409)
         except (ValueError, KeyError, TypeError, zipfile.BadZipFile, ET.ParseError) as exc:
             self.send_json({"error": str(exc)}, 400)
         except FileNotFoundError as exc:

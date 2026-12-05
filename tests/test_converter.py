@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from novel_audio.books import Book, Chapter
-from novel_audio.converter import convert_book, slug
+from novel_audio.converter import Paused, convert_book, slug
 from novel_audio.engines import Cancelled
 
 
@@ -40,8 +40,39 @@ class ConverterTests(unittest.TestCase):
         self.merge.start()
         self.addCleanup(self.merge.stop)
 
-    def convert(self, engine, book=None, cancel=None):
-        return convert_book(book or self.book, [0], engine, self.root / "out", cancel or threading.Event(), ffmpeg="fake")
+    def convert(self, engine, book=None, cancel=None, **options):
+        return convert_book(book or self.book, [0], engine, self.root / "out", cancel or threading.Event(),
+                            ffmpeg="fake", **options)
+
+    def test_parallel_pause_saves_started_chunks_and_resume_preserves_order(self):
+        letters = "甲乙丙丁戊己"
+        book = Book(self.book.path, self.book.title, (Chapter("第一章", "".join(c * 1200 for c in letters)),))
+        pause = threading.Event()
+        barrier = threading.Barrier(2, action=pause.set, timeout=5)
+        first = FakeEngine()
+        first.synthesize = lambda text, destination, cancel: (
+            barrier.wait(), destination.write_bytes(text.encode())
+        )
+        with self.assertRaises(Paused):
+            self.convert(first, book, concurrency=2, pause=pause)
+        self.assertEqual(sorted(p.name for p in self.root.rglob("*.wav")), ["00000.wav", "00001.wav"])
+        self.assertFalse(list(self.root.rglob("*.mp3")))
+
+        second = FakeEngine()
+        resumed = set()
+        resumed_barrier = threading.Barrier(4, timeout=5)
+        lock = threading.Lock()
+
+        def synthesize(text, destination, cancel):
+            with lock:
+                resumed.add(text[0])
+            resumed_barrier.wait()
+            destination.write_bytes(text.encode())
+
+        second.synthesize = synthesize
+        output, = self.convert(second, book, concurrency=4)
+        self.assertEqual(resumed, set(letters[2:]))
+        self.assertEqual(output.read_bytes(), book.chapters[0].text.encode())
 
     def test_resume_after_failure_and_no_partial_export(self):
         engine = FakeEngine(fail_on=2)

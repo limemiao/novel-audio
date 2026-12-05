@@ -4,8 +4,8 @@ const $$ = (selector) => [...document.querySelectorAll(selector)];
 const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmt = n => Number(n).toLocaleString("zh-CN");
-const activeStatus = status => ["queued", "running", "cancelling"].includes(status);
-const statusName = {queued:"排队中", running:"制作中", cancelling:"正在停止", completed:"已完成", cancelled:"已停止", failed:"未完成"};
+const activeStatus = status => ["queued", "running", "pausing", "cancelling"].includes(status);
+const statusName = {queued:"排队中", running:"制作中", pausing:"正在暂停", paused:"已暂停", cancelling:"正在停止", completed:"已完成", cancelled:"已停止", failed:"未完成"};
 const state = {books:[], series:[], config:null, book:null, selectedId:null, selected:new Set(), engine:"system", lastVoice:{}, page:1, pageSize:12, jobs:[], audio:[], view:"library", submitting:false, watched:new Map(), currentAudio:null, loadSequence:0, initialized:false};
 let toastTimer;
 
@@ -166,12 +166,12 @@ async function readChapter(index) {
     $("#reader-text").textContent = chapter.text + (chapter.truncated ? "\n\n……仅预览前 20,000 字符，制作时使用完整正文。" : "");
   } catch (error) { $("#reader-text").textContent = error.message; }
 }
-async function submit(preview, retryData = null) {
-  if (!retryData && (!state.book || !state.selected.size || state.submitting)) return;
+async function submit(preview) {
+  if (!state.book || !state.selected.size || state.submitting) return;
   state.submitting = true;
   updateSelection();
   try {
-    const data = retryData || {book_id:state.selectedId, chapters:[...state.selected].sort((a,b) => a-b), engine:state.engine, voice:$("#voice").value, rate:Number($("#rate").value), preview};
+    const data = {book_id:state.selectedId, chapters:[...state.selected].sort((a,b) => a-b), engine:state.engine, voice:$("#voice").value, rate:Number($("#rate").value), concurrency:Number($("#concurrency").value), preview};
     const job = await post("/api/jobs", data);
     state.watched.set(job.id, job.preview);
     toast(job.preview ? "正在准备试听，完成后会出现在底部播放器。" : "已加入制作队列，随时可以在「制作任务」查看进度。");
@@ -182,11 +182,63 @@ async function submit(preview, retryData = null) {
 function jobProgress(job) {
   return job.status === "completed" ? 100 : job.total ? Math.min(99, Math.round(job.done / job.total * 100)) : 0;
 }
+const archiveOpen = {tasks:new Map(), audio:new Map()};
+const chapterOrder = new Intl.Collator("zh-CN", {numeric:true});
+const audioTitle = file => file.title.replace(/^\d+-/, "");
+const voiceLabel = voice => voice.replace(/^Microsoft /, "").replace(/ Desktop - Chinese \(Simplified\)$/, "");
+const resumeChoices = new Map();
+function concurrencyOptions(selected) {
+  return (state.config?.concurrency_choices || [1]).map(value =>
+    `<option value="${value}" ${value === selected ? "selected" : ""}>${value} 路</option>`).join("");
+}
+
+function renderArchive(view, groups, unit, renderRows, emptyState) {
+  const list = $(view === "tasks" ? "#tasks-list" : "#audio-list");
+  const open = archiveOpen[view];
+  for (const group of list.querySelectorAll(".archive-group")) open.set(group.dataset.novel, group.open);
+  list.innerHTML = groups.size ? [...groups].map(([title, rows], index) => `
+    <details class="archive-group" data-novel="${esc(title)}" ${(open.get(title) ?? index === 0) ? "open" : ""}>
+      <summary>${icon("chevron")}${icon("folder")}<span class="archive-title">${esc(title)}</span><span class="archive-count">${fmt(rows.length)} ${unit}</span></summary>
+      <div class="archive-rows">${renderRows(rows)}</div>
+    </details>`).join("") : emptyState;
+}
+
+function groupByNovel(items, titleOf) {
+  const groups = new Map();
+  for (const item of items) {
+    const title = titleOf(item);
+    if (!groups.has(title)) groups.set(title, []);
+    groups.get(title).push(item);
+  }
+  return groups;
+}
+
 function renderJobs() {
   const active = state.jobs.filter(job => activeStatus(job.status));
   $("#nav-jobs").textContent = active.length;
   $("#task-count").textContent = state.jobs.length;
-  $("#tasks-list").innerHTML = state.jobs.length ? state.jobs.map(job => `<article class="task-card"><div class="task-symbol">${icon(job.preview ? "headphones" : "wave")}</div><div class="task-body"><div class="task-top"><h3>${esc(job.title)}</h3><span class="status-pill ${job.status}">${statusName[job.status] || job.status}</span></div><p class="task-meta">${job.preview ? "180 字试听" : `${job.chapters.length} 个章节`} · ${job.engine === "edge" ? "自然语音" : "离线语音"} · ${esc(job.voice.replace("Microsoft ", "").replace(" Desktop - Chinese (Simplified)", ""))} · ${new Date(job.created * 1000).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"})}</p><div class="progress-track" role="progressbar" aria-label="转换进度" aria-valuenow="${jobProgress(job)}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" style="width:${jobProgress(job)}%"></div></div><div class="task-message">${esc(job.message)}</div><div class="task-actions">${activeStatus(job.status) ? `<button class="button quiet compact" data-cancel="${job.id}" ${job.status === "cancelling" ? "disabled" : ""}>${job.status === "queued" ? "取消排队" : "停止并保留进度"}</button>` : ""}${["failed","cancelled"].includes(job.status) ? `<button class="button secondary compact" data-retry="${job.id}">${icon("refresh")}继续制作</button>` : ""}${job.outputs.length ? `<button class="button secondary compact" data-audio="${job.outputs[0]}">${icon("play")}播放${job.preview ? "试听" : "首章"}</button><button class="text-button" data-view="audio">查看音频</button>` : ""}</div></div></article>`).join("") : empty("好故事，值得一个好声音", "挑选小说和朗读声音，开始你的第一段有声旅程。", "wave", '<button class="button primary compact" data-view="library">从书架开始</button>');
+  const availableAudio = new Set(state.audio.map(file => file.id));
+  const groups = groupByNovel([...active, ...state.jobs.filter(job => !activeStatus(job.status))], job => job.title);
+  renderArchive("tasks", groups, "项任务", jobs => jobs.map(job => {
+    const firstAudio = job.outputs.find(id => availableAudio.has(id));
+    const progress = jobProgress(job);
+    return `<article class="task-card">
+      <div class="task-symbol">${icon(job.preview ? "headphones" : "wave")}</div>
+      <div class="task-body">
+        <div class="task-top"><h3>${job.preview ? "180 字试听" : `${job.chapters.length} 个章节`}</h3><span class="status-pill ${esc(job.status)}">${esc(statusName[job.status] || job.status)}</span></div>
+        <p class="task-meta">${job.engine === "edge" ? "自然语音" : "离线语音"} · ${esc(voiceLabel(job.voice))} · ${job.concurrency || 1} 路并发 · ${new Date(job.created * 1000).toLocaleString("zh-CN", {month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit"})}</p>
+        <div class="progress-track" role="progressbar" aria-label="转换进度" aria-valuenow="${progress}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" style="width:${progress}%"></div></div>
+        <div class="task-message">${esc(job.message)}</div>
+        <div class="task-actions">
+          ${["queued","running"].includes(job.status) ? `<button class="button secondary compact" data-pause-job="${job.id}">${icon("pause")}暂停</button>` : ""}
+          ${["paused","cancelled","failed"].includes(job.status) ? `<label class="concurrency-field">并发数<select data-resume-concurrency="${job.id}">${concurrencyOptions(resumeChoices.get(job.id) ?? (job.concurrency || 1))}</select></label><button class="button secondary compact" data-resume-job="${job.id}">${icon("play")}继续制作</button>` : ""}
+          ${activeStatus(job.status) ? `<button class="button quiet compact" data-cancel="${job.id}" ${job.status === "cancelling" ? "disabled" : ""}>${job.status === "queued" ? "取消排队" : "停止并保留进度"}</button>` : ""}
+          ${firstAudio ? `<button class="button secondary compact" data-audio="${firstAudio}">${icon("play")}播放${job.preview ? "试听" : firstAudio === job.outputs[0] ? "首章" : "章节"}</button><button class="text-button" data-view="audio">查看音频</button>` : ""}
+          ${!activeStatus(job.status) ? `<button class="icon-button delete-button" data-delete-job="${job.id}" title="删除任务记录" aria-label="删除任务记录">${icon("trash")}</button>` : ""}
+        </div>
+      </div>
+    </article>`;
+  }).join(""), empty("暂无制作任务", "从书架选择小说和声音后即可开始制作。", "wave", '<button class="button primary compact" data-view="library">去书架</button>'));
   const current = active[0] || state.jobs.find(job => state.watched.has(job.id));
   const inline = $("#inline-job");
   inline.classList.toggle("hidden", !current);
@@ -194,27 +246,40 @@ function renderJobs() {
 }
 function renderAudio() {
   $("#nav-audio").textContent = state.audio.length;
-  $("#audio-count").textContent = state.audio.length;
   const filter = $("#audio-filter").value;
   const files = state.audio.filter(file => filter === "all" || file.kind === filter);
-  $("#audio-list").innerHTML = files.length ? files.map(file => `<article class="audio-item"><button class="audio-play" data-audio="${file.id}" aria-label="播放 ${esc(file.title)}">${icon("play")}</button><div><h3>${esc(file.title.replace(/^\d+-/, ""))}</h3><p>${esc(file.book)}</p></div><span class="status-pill">${file.kind === "preview" ? "试听" : "章节"}</span><span class="audio-size">${(file.size / 1024 / 1024).toFixed(1)} MB</span><a class="icon-button" href="${file.url}?download=1" title="下载 MP3" aria-label="下载 ${esc(file.title)}">${icon("download")}</a></article>`).join("") : empty("这里，将收藏你的有声故事", "完成制作后，章节和试听都会自动出现在这里。", "headphones", '<button class="button primary compact" data-view="library">去制作第一本</button>');
+  $("#audio-count").textContent = files.length;
+  const groups = groupByNovel(files, file => file.book);
+  renderArchive("audio", groups, "段音频", entries => entries.sort((a, b) =>
+    Number(a.kind === "preview") - Number(b.kind === "preview") || chapterOrder.compare(a.title, b.title)
+  ).map(file => `<article class="audio-item">
+    <button class="audio-play" data-audio="${file.id}" aria-label="播放 ${esc(audioTitle(file))}">${icon("play")}</button>
+    <div><h3>${esc(audioTitle(file))}</h3>${file.voice ? `<p>${esc(voiceLabel(file.voice))}</p>` : ""}</div>
+    <span class="status-pill">${file.kind === "preview" ? "试听" : "章节"}</span>
+    <span class="audio-size">${(file.size / 1024 / 1024).toFixed(1)} MB</span>
+    <a class="icon-button" href="${file.url}?download=1" title="下载 MP3" aria-label="下载 ${esc(audioTitle(file))}">${icon("download")}</a>
+    <button class="icon-button delete-button" data-delete-audio="${file.id}" title="删除音频" aria-label="删除 ${esc(audioTitle(file))}">${icon("trash")}</button>
+  </article>`).join(""), state.audio.length ? empty("此类别暂无音频", "可以切换到全部音频。", "headphones") :
+    empty("暂无音频", "制作完成的章节和试听会出现在这里。", "headphones", '<button class="button primary compact" data-view="library">去书架</button>'));
 }
-let polling = false;
-async function poll() {
-  if (polling) return;
-  polling = true;
+let polling = null;
+function poll() {
+  if (!polling) polling = updateLists().finally(() => { polling = null; });
+  return polling;
+}
+async function updateLists() {
   try {
     const [jobs, files] = await Promise.all([api("/api/jobs"), api("/api/audio")]);
     const jobsChanged = JSON.stringify(jobs) !== JSON.stringify(state.jobs);
     const audioChanged = JSON.stringify(files) !== JSON.stringify(state.audio);
     state.jobs = jobs;
     state.audio = files;
-    if (jobsChanged || !state.initialized) renderJobs();
+    if (jobsChanged || audioChanged || !state.initialized) renderJobs();
     if (audioChanged || !state.initialized) renderAudio();
     state.initialized = true;
     $("#connection-label").textContent = "本地服务已连接";
     for (const job of jobs) {
-      if (!state.watched.has(job.id) || activeStatus(job.status)) continue;
+      if (!state.watched.has(job.id) || activeStatus(job.status) || job.status === "paused") continue;
       if (job.status === "completed") {
         if (state.watched.get(job.id) && job.outputs.length) {
           await playAudio(job.outputs[0]);
@@ -223,7 +288,6 @@ async function poll() {
       state.watched.delete(job.id);
     }
   } catch (error) { $("#connection-label").textContent = "连接中断，请检查本地服务"; }
-  finally { polling = false; }
 }
 async function playAudio(id) {
   let file = state.audio.find(item => item.id === id);
@@ -233,7 +297,7 @@ async function playAudio(id) {
   }
   if (!file) { toast("这段音频已被移动或删除。", true); return; }
   state.currentAudio = file;
-  $("#player-title").textContent = file.title.replace(/^\d+-/, "");
+  $("#player-title").textContent = audioTitle(file);
   $("#player-subtitle").textContent = file.book;
   $("#player-download").href = `${file.url}?download=1`;
   $("#player-download").classList.remove("disabled");
@@ -250,6 +314,47 @@ function clock(seconds) {
   if (!Number.isFinite(seconds)) return "0:00";
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2,"0")}`;
 }
+function resetPlayer() {
+  state.currentAudio = null;
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  $("#player-title").textContent = "下一段好故事，等你按下播放";
+  $("#player-subtitle").textContent = "试听或选择已生成的音频";
+  $("#player-download").removeAttribute("href");
+  $("#player-download").classList.add("disabled");
+  $("#play-button").disabled = true;
+}
+const deleteDialog = $("#delete-dialog");
+let deletion = null;
+function confirmDelete(type, item, button) {
+  if (!item || deletion) return;
+  deletion = {type, id:item.id, button};
+  const isAudio = type === "audio";
+  $("#delete-title").textContent = isAudio ? "删除音频？" : "删除任务记录？";
+  $("#delete-description").textContent = isAudio
+    ? `将从本机删除《${item.book}》中的「${audioTitle(item)}」MP3。`
+    : `将删除《${item.title}》的这条任务记录。已生成的音频仍可在「我的音频」播放。`;
+  deleteDialog.returnValue = "";
+  deleteDialog.showModal();
+}
+deleteDialog.addEventListener("close", async () => {
+  const {type, id, button} = deletion;
+  if (deleteDialog.returnValue !== "delete") { deletion = null; return; }
+  button.disabled = true;
+  try {
+    if (type === "audio" && state.currentAudio?.id === id) resetPlayer();
+    await post(`/api/${type}/${id}/delete`, {});
+    if (type === "jobs") {
+      state.watched.delete(id);
+      resumeChoices.delete(id);
+    }
+    await polling;
+    await poll();
+    toast(type === "audio" ? "音频已删除。" : "任务记录已删除。");
+  } catch (error) { toast(error.message, true); }
+  finally { button.disabled = false; deletion = null; }
+});
 async function upload(file) {
   if (!file) return;
   if (file.size > 64 * 1024 * 1024) { toast("文件超过 64 MB，请先拆分。", true); return; }
@@ -279,6 +384,35 @@ document.addEventListener("click", async event => {
   if (reader) { await readChapter(Number(reader.dataset.read)); return; }
   const engine = event.target.closest("[data-engine]");
   if (engine) { selectEngine(engine.dataset.engine); return; }
+  const deleteAudio = event.target.closest("[data-delete-audio]");
+  if (deleteAudio) {
+    confirmDelete("audio", state.audio.find(file => file.id === deleteAudio.dataset.deleteAudio), deleteAudio);
+    return;
+  }
+  const deleteJob = event.target.closest("[data-delete-job]");
+  if (deleteJob) {
+    confirmDelete("jobs", state.jobs.find(job => job.id === deleteJob.dataset.deleteJob), deleteJob);
+    return;
+  }
+  const pause = event.target.closest("[data-pause-job]");
+  const resume = event.target.closest("[data-resume-job]");
+  if (pause || resume) {
+    const button = pause || resume;
+    const id = pause ? pause.dataset.pauseJob : resume.dataset.resumeJob;
+    button.disabled = true;
+    try {
+      const data = resume ? {concurrency:Number(resume.closest(".task-actions").querySelector("[data-resume-concurrency]").value)} : {};
+      const job = await post(`/api/jobs/${id}/${pause ? "pause" : "resume"}`, data);
+      if (resume) {
+        resumeChoices.delete(id);
+        state.watched.set(id, job.preview);
+      }
+      await polling;
+      await poll();
+    } catch (error) { toast(error.message, true); }
+    finally { button.disabled = false; }
+    return;
+  }
   const cancel = event.target.closest("[data-cancel]");
   if (cancel) {
     cancel.disabled = true;
@@ -286,15 +420,13 @@ document.addEventListener("click", async event => {
     catch (error) { toast(error.message, true); cancel.disabled = false; }
     return;
   }
-  const retry = event.target.closest("[data-retry]");
-  if (retry) {
-    const job = state.jobs.find(j => j.id === retry.dataset.retry);
-    if (job) await submit(job.preview, {book_id:job.book_id, chapters:job.chapters, engine:job.engine, voice:job.voice, rate:job.rate, preview:job.preview});
-    return;
-  }
   const play = event.target.closest("[data-audio]");
   if (play) await playAudio(play.dataset.audio);
   if (event.target.closest(".dialog-close")) event.target.closest("dialog").close();
+});
+$("#tasks-list").addEventListener("change", event => {
+  const select = event.target.closest("[data-resume-concurrency]");
+  if (select) resumeChoices.set(select.dataset.resumeConcurrency, Number(select.value));
 });
 $("#chapter-list").addEventListener("change", event => {
   const input = event.target.closest("[data-chapter]");
@@ -364,6 +496,7 @@ async function initialize() {
   try {
     const [config, library] = await Promise.all([api("/api/config"), api("/api/library")]);
     state.config = adaptVoiceConfig(config);
+    $("#concurrency").innerHTML = concurrencyOptions(Number($("#concurrency").value));
     populateVoiceFilters();
     $("#settings-library").textContent = config.library;
     $("#settings-output").textContent = config.output;

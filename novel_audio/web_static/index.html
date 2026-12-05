@@ -25,6 +25,8 @@
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6m3 0V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m-6 4v7m4-7v7"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M5 3v5m0 4v9M12 3v10m0 4v4M19 3v3m0 4v11M2 8h6m1 9h6m1-11h6"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3Zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></symbol>
@@ -62,7 +64,7 @@
             <div id="voice-filters" class="voice-filters hidden"><div class="voice-filter-row"><select id="voice-locale" aria-label="音色语言和地区"><option value="zh">中文 · 全部地区</option><option value="all">全部语言</option></select><select id="voice-gender" aria-label="音色性别"><option value="all">全部声音</option><option value="Female">女声</option><option value="Male">男声</option></select></div><label class="search-box voice-search"><svg class="icon"><use href="#i-search"/></svg><input id="voice-search" type="search" placeholder="搜索音色，如云扬、晓北…" aria-label="搜索音色"></label><div class="voice-catalog-info"><span id="voice-count" aria-live="polite"></span><button id="refresh-voices" class="text-button" title="联网更新可用音色">刷新音色<svg class="icon"><use href="#i-refresh"/></svg></button></div></div>
             <select id="voice" aria-label="朗读声音"><option>正在读取声音…</option></select><p id="engine-note" class="field-note">使用本机语音，文字留在你的电脑。</p><div class="field-heading speed-heading"><label for="rate">朗读语速</label><output id="rate-label" for="rate">标准 · 0%</output></div><input id="rate" type="range" min="-50" max="100" step="10" value="0"><div class="range-labels"><span>舒缓</span><span>轻快</span></div></div>
           <div class="workbench-section chapter-section"><div class="field-heading"><span>制作章节 <b id="selection-count">0</b></span><button id="select-all" class="text-button">全选</button></div><div id="chapter-list" class="chapter-list"><div class="chapter-empty">选择小说后，章节会出现在这里</div></div><div class="chapter-summary"><span id="selected-characters">尚未选择章节</span><span>MP3 · 96 kbps</span></div></div>
-          <div class="workbench-actions"><button id="preview-button" class="button secondary" disabled><svg class="icon"><use href="#i-play"/></svg>试听 180 字</button><button id="generate-button" class="button primary" disabled>开始制作<svg class="icon"><use href="#i-arrow"/></svg></button><p>可随时停止，已完成的分段会为你保留。</p></div>
+          <div class="workbench-actions"><label class="concurrency-field">并发数<select id="concurrency"><option value="1">1 路</option></select></label><button id="preview-button" class="button secondary" disabled><svg class="icon"><use href="#i-play"/></svg>试听 180 字</button><button id="generate-button" class="button primary" disabled>开始制作<svg class="icon"><use href="#i-arrow"/></svg></button><p>可暂停制作，已完成的分段会保留。</p></div>
           <div id="inline-job" class="inline-job hidden" aria-live="polite"></div>
         </aside></div>
       </section>
@@ -75,6 +77,13 @@
 
   <section class="player" aria-label="音频播放器"><div class="player-track"><span class="player-art"><svg class="icon"><use href="#i-wave"/></svg></span><div><strong id="player-title">下一段好故事，等你按下播放</strong><span id="player-subtitle">试听或选择已生成的音频</span></div></div><div class="player-center"><button id="play-button" class="play-button" aria-label="播放" disabled><svg class="icon"><use href="#i-play"/></svg></button><span id="current-time">0:00</span><input id="seek" aria-label="播放进度" type="range" value="0" min="0" max="1000" disabled><span id="duration">0:00</span></div><div class="player-tools"><select id="playback-rate" aria-label="播放速度"><option value="1">1.0×</option><option value="0.75">0.75×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2.0×</option></select><svg class="icon"><use href="#i-volume"/></svg><input id="volume" type="range" min="0" max="1" step="0.05" value="0.8" aria-label="音量"><a id="player-download" class="icon-button disabled" aria-label="下载当前音频" title="下载音频"><svg class="icon"><use href="#i-download"/></svg></a></div><audio id="audio" preload="metadata"></audio></section>
 
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+    <form method="dialog" class="delete-dialog-body">
+      <h2 id="delete-title">确认删除</h2>
+      <p id="delete-description"></p>
+      <div class="delete-dialog-actions"><button class="button secondary" value="cancel" autofocus>取消</button><button class="button danger" value="delete">删除</button></div>
+    </form>
+  </dialog>
   <dialog id="reader-dialog"><div class="dialog-heading"><div><span class="field-eyebrow">CHAPTER PREVIEW</span><h2 id="reader-title">章节预览</h2></div><button class="icon-button dialog-close" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div><div id="reader-text" class="reader-text"></div></dialog>
   <dialog id="settings-dialog"><div class="dialog-heading"><div><span class="field-eyebrow">YOUR LOCAL WORKSPACE</span><h2>工作台设置</h2></div><button class="icon-button dialog-close" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="settings-body"><div class="setting-row"><span>小说书库</span><code id="settings-library"></code></div><div class="setting-row"><span>音频保存位置</span><code id="settings-output"></code></div><p>默认目录可在项目的 <code>config.json</code> 中修改，保存后重启服务。也可以使用「导入小说」添加 EPUB 或 TXT。</p><div class="settings-notice"><svg class="icon"><use href="#i-headphones"/></svg><div><strong>你的书架，在你的电脑。</strong><p>服务仅在本机运行。离线语音完全在本地合成；自然语音使用微软在线服务，待朗读文字会发送到该服务。</p></div></div></div></dialog>
   <input id="file-input" type="file" accept=".epub,.txt" hidden>

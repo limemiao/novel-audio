@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -10,6 +11,7 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 from novel_audio.engines import Cancelled
+from novel_audio.converter import Paused, chapter_lock, slug
 from novel_audio.web import create_server, identifier
 
 
@@ -106,7 +108,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(json.loads(self.request("/api/audio")[2])), 1)
 
     def test_queue_completion_and_persistent_history(self):
-        def convert(book, indices, engine, output, cancel, progress):
+        def convert(book, indices, engine, output, cancel, progress, **options):
             progress(1, 1, "完成")
             path = output / "book" / "chapter.mp3"
             path.parent.mkdir(parents=True)
@@ -119,20 +121,140 @@ class WebTests(unittest.TestCase):
             self.assertEqual(len(job["outputs"]), 1)
             self.assertTrue(self.server.app.state_path.exists())
 
+    def test_audio_and_task_deletion_are_independent(self):
+        title = "小说长标题" * 12
+        key = identifier(self.source)
+        chapter = self.assets / "output" / f"{slug(title)}-{key[:8]}" / "0001-清晨"
+        chunks = chapter / ".chunks"
+        chunks.mkdir(parents=True)
+        preview = self.assets / "preview" / chapter.parent.name / chapter.name / "试听.mp3"
+        preview.parent.mkdir(parents=True)
+        audio = chapter / "清晨.mp3"
+        chunk = chunks / "00000.mp3"
+        for path in (audio, preview, chunk):
+            path.write_bytes(b"test-audio")
+        job = self.data() | {"id": "a" * 32, "title": title, "status": "completed", "outputs": [identifier(audio)]}
+        other_job = job | {"id": "b" * 32, "outputs": [identifier(preview)]}
+        with self.server.app.lock:
+            self.server.app.jobs = [other_job, job]
+            self.server.app.save_jobs()
+        listing = json.loads(self.request("/api/audio")[2])
+        self.assertEqual(len(listing), 2)
+        self.assertEqual({entry["book"] for entry in listing}, {title})
+
+        delete_audio = f"/api/audio/{identifier(audio)}/delete"
+        self.assertEqual(self.request(delete_audio, b"{}")[0], 403)
+        with chapter_lock(chapter):
+            self.assertEqual(self.request(delete_audio, {})[0], 500)
+            self.assertTrue(audio.exists())
+        self.assertEqual(self.request(delete_audio, {})[0], 200)
+        self.assertEqual(self.request(delete_audio, {})[0], 404)
+        self.assertFalse(audio.exists())
+        self.assertTrue(chunk.exists())
+        self.assertTrue(preview.exists())
+        self.assertEqual(len(self.server.app.job_data()), 2)
+
+        self.assertEqual(self.request(f"/api/jobs/{other_job['id']}/delete", {})[0], 200)
+        remaining = json.loads(self.server.app.state_path.read_text(encoding="utf-8"))
+        self.assertEqual([item["id"] for item in remaining], [job["id"]])
+        self.assertEqual(self.request(f"/api/audio/{identifier(preview)}")[0], 200)
+
     def test_running_and_queued_cancellation(self):
         entered = threading.Event()
-        def convert(book, indices, engine, output, cancel, progress):
+        def convert(book, indices, engine, output, cancel, progress, **options):
             entered.set()
             cancel.wait(4)
             raise Cancelled()
         with patch("novel_audio.web.convert_book", side_effect=convert):
             first = self.server.app.submit(self.data())
             self.assertTrue(entered.wait(2))
-            second = self.server.app.submit(self.data())
+            second = self.server.app.submit(self.data() | {"preview": True})
+            self.assertEqual(self.request(f"/api/jobs/{first['id']}/delete", {})[0], 400)
+            self.assertEqual(self.request(f"/api/jobs/{second['id']}/delete", {})[0], 400)
             self.server.app.cancel_job(second["id"])
             self.assertEqual(self.await_status(second["id"], {"cancelled"})["status"], "cancelled")
+            self.assertEqual(self.request(f"/api/jobs/{second['id']}/delete", {})[0], 200)
             self.server.app.cancel_job(first["id"])
             self.assertEqual(self.await_status(first["id"], {"cancelled"})["status"], "cancelled")
+
+    def test_pause_and_resume_take_new_concurrency(self):
+        entered = threading.Event()
+        runs = []
+
+        def convert(book, indices, engine, output, cancel, progress, *, concurrency, pause):
+            runs.append(concurrency)
+            if len(runs) == 1:
+                entered.set()
+                if not pause.wait(3):
+                    raise TimeoutError("Pause never arrived")
+                progress(2, 8, "保存分段")
+                raise Paused()
+            progress(8, 8, "完成")
+            return []
+
+        with patch("novel_audio.web.convert_book", side_effect=convert):
+            self.assertEqual(self.request("/api/jobs", self.data() | {"concurrency": True})[0], 400)
+            first = self.server.app.submit(self.data() | {"concurrency": 2})
+            self.assertTrue(entered.wait(2))
+            # Pause and resume a queued job before the worker sees its first queue entry.
+            queued = self.server.app.submit(self.data() | {"preview": True})
+            self.assertEqual(self.request(f"/api/jobs/{queued['id']}/pause", {})[0], 200)
+            self.assertEqual(self.request(f"/api/jobs/{queued['id']}/resume", {"concurrency": 4})[0], 200)
+            key = first["id"]
+            self.assertEqual(self.request(f"/api/jobs/{key}/pause", {})[0], 200)
+            paused = self.await_status(key, {"paused"})
+            self.assertEqual((paused["done"], paused["total"]), (2, 8))
+            self.assertEqual(self.request(f"/api/jobs/{key}/resume", {"concurrency": 3})[0], 400)
+            self.assertEqual(self.request(f"/api/jobs/{key}/resume", {"concurrency": 16})[0], 200)
+            finished = self.await_status(key, {"completed"})
+            self.assertEqual(finished["concurrency"], 16)
+            self.assertEqual(runs, [2, 4, 16])
+            saved = json.loads(self.server.app.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(next(j for j in saved if j["id"] == key)["concurrency"], 16)
+
+    def test_duplicate_book_voice_blocks_concurrent_submissions_and_existing_history(self):
+        started = threading.Event()
+        finish = threading.Event()
+
+        def convert(*args, **options):
+            started.set()
+            if not finish.wait(4):
+                raise TimeoutError("Test did not release conversion")
+            return []
+
+        with patch("novel_audio.web.convert_book", side_effect=convert):
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first, second = pool.map(lambda _: self.request("/api/jobs", self.data()), range(2))
+                self.assertEqual(sorted([first[0], second[0]]), [201, 409])
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.request("/api/jobs", self.data() | {"preview": True})[0], 201)
+                other = self.library / "other"
+                other.mkdir()
+                same_title = other / self.source.name
+                same_title.write_bytes(self.source.read_bytes())
+                self.server.app.refresh()
+                self.assertEqual(self.request("/api/jobs", self.data() | {"book_id": identifier(same_title)})[0], 201)
+                self.server.app.voices.append("other-voice")
+                self.assertEqual(self.request("/api/jobs", self.data() | {"voice": "other-voice"})[0], 201)
+            finally:
+                finish.set()
+            created = first if first[0] == 201 else second
+            self.await_status(json.loads(created[2])["id"], {"completed"})
+            status, _, body = self.request("/api/jobs", self.data() | {"chapters": [1], "rate": 10, "concurrency": 8})
+            self.assertEqual(status, 409)
+            self.assertIn("重复任务", json.loads(body)["error"])
+            self.assertEqual(len(self.server.app.job_data()), 4)
+
+    def test_failed_job_resumes_in_place(self):
+        with patch("novel_audio.web.convert_book", side_effect=[RuntimeError("失败"), []]):
+            job = self.server.app.submit(self.data())
+            key = job["id"]
+            self.await_status(key, {"failed"})
+            self.assertEqual(self.request("/api/jobs", self.data())[0], 409)
+            self.assertEqual(self.request(f"/api/jobs/{key}/resume", {"concurrency": 4})[0], 200)
+            self.assertEqual(self.await_status(key, {"completed"})["concurrency"], 4)
+            self.assertEqual(len(self.server.app.job_data()), 1)
 
     def test_expanded_voice_can_be_submitted_and_unknown_voice_rejected(self):
         config = json.loads(self.request("/api/config")[2])

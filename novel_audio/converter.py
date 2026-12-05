@@ -6,11 +6,26 @@ import json
 import re
 import shutil
 import threading
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
 from .books import Book, split_text
 from .engines import check_cancel, run_process
+
+CONCURRENCY_CHOICES = (1, 2, 4, 8, 16)
+
+
+class Paused(Exception):
+    pass
+
+
+def validate_concurrency(value):
+    if type(value) is not int or value not in CONCURRENCY_CHOICES:
+        raise ValueError("并发数必须为 1、2、4、8 或 16")
+    return value
 
 
 def digest(data: bytes) -> str:
@@ -41,6 +56,19 @@ def valid_file(path: Path, expected: str | None) -> bool:
     return bool(expected and path.is_file() and path.stat().st_size > 0 and file_digest(path) == expected)
 
 
+@contextmanager
+def chapter_lock(folder: Path):
+    lock = folder / ".lock"
+    try:
+        lock.open("x").close()
+    except FileExistsError as exc:
+        raise RuntimeError(f"章节正在被其他任务使用。如上次程序异常退出，确认没有转换任务后删除：{lock}") from exc
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
 def merge_audio(chunks: list[Path], destination: Path, cancel: threading.Event, ffmpeg: str):
     # Only generated, relative ASCII names enter the concat file.
     listing = chunks[0].parent / "concat.txt"
@@ -57,9 +85,26 @@ def merge_audio(chunks: list[Path], destination: Path, cancel: threading.Event, 
         listing.unlink(missing_ok=True)
 
 
+def synthesize_chunk(engine, text, chunk, cancel):
+    check_cancel(cancel)
+    partial = chunk.with_suffix(".partial" + engine.extension)
+    try:
+        engine.synthesize(text, partial, cancel)
+        check_cancel(cancel)
+        if not partial.is_file() or partial.stat().st_size < 100:
+            raise RuntimeError("语音引擎返回空音频")
+        partial.replace(chunk)
+        return file_digest(chunk)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def convert_book(book: Book, indices: list[int], engine, output_root: Path,
                  cancel: threading.Event, progress: Callable[[int, int, str], None] = lambda *_: None,
-                 ffmpeg: str | None = None) -> list[Path]:
+                 ffmpeg: str | None = None, *, concurrency: int = 1,
+                 pause: threading.Event | None = None) -> list[Path]:
+    validate_concurrency(concurrency)
+    pause = pause if pause is not None else threading.Event()
     ffmpeg = ffmpeg or shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("未找到 FFmpeg，请将 ffmpeg.exe 加入 PATH 后重启程序")
@@ -74,6 +119,8 @@ def convert_book(book: Book, indices: list[int], engine, output_root: Path,
     results = []
     for index, parts in jobs:
         check_cancel(cancel)
+        if pause.is_set():
+            raise Paused()
         chapter = book.chapters[index]
         if not parts:
             raise ValueError(f"章节没有正文：{chapter.title}")
@@ -81,14 +128,7 @@ def convert_book(book: Book, indices: list[int], engine, output_root: Path,
         key = digest(json.dumps(settings, sort_keys=True).encode())[:12]
         folder = directory / f"{index + 1:04d}-{slug(chapter.title, 32)}-{key}"
         folder.mkdir(exist_ok=True)
-        # Exclusive per-chapter lock also protects separate app instances.
-        lock = folder / ".lock"
-        try:
-            handle = lock.open("x")
-        except FileExistsError as exc:
-            raise RuntimeError(f"章节正在被其他任务使用。如上次程序异常退出，确认没有转换任务后删除：{lock}") from exc
-        try:
-            handle.close()
+        with chapter_lock(folder):
             manifest_path = folder / "manifest.json"
             try:
                 state = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -106,32 +146,48 @@ def convert_book(book: Book, indices: list[int], engine, output_root: Path,
                 continue
             chunk_dir = folder / ".chunks"
             chunk_dir.mkdir(exist_ok=True)
-            paths = []
-            for number, text in enumerate(parts):
+            paths = [chunk_dir / f"{number:05d}{engine.extension}" for number in range(len(parts))]
+            missing = deque()
+            for text, chunk in zip(parts, paths):
                 check_cancel(cancel)
-                chunk = chunk_dir / f"{number:05d}{engine.extension}"
-                paths.append(chunk)
-                if not valid_file(chunk, state["chunks"].get(chunk.name)):
-                    progress(completed, total, f"{chapter.title} · 分段 {number + 1}/{len(parts)}")
-                    partial = chunk.with_suffix(".partial" + engine.extension)
-                    try:
-                        engine.synthesize(text, partial, cancel)
-                        check_cancel(cancel)
-                        if not partial.is_file() or partial.stat().st_size < 100:
-                            raise RuntimeError("语音引擎返回空音频")
-                        partial.replace(chunk)
-                    finally:
-                        partial.unlink(missing_ok=True)
-                    state["chunks"][chunk.name] = file_digest(chunk)
-                    write_json(manifest_path, state)
-                completed += 1
-                progress(completed, total, f"已完成 {completed}/{total} 段")
+                if valid_file(chunk, state["chunks"].get(chunk.name)):
+                    completed += 1
+                else:
+                    missing.append((text, chunk))
+            progress(completed, total, f"{chapter.title} · 已完成 {completed}/{total} 段")
+            if missing:
+                pending = {}
+                failure = None
+                with ThreadPoolExecutor(max_workers=min(concurrency, len(missing))) as pool:
+                    while missing or pending:
+                        while (missing and len(pending) < concurrency and failure is None
+                               and not pause.is_set() and not cancel.is_set()):
+                            text, chunk = missing.popleft()
+                            pending[pool.submit(synthesize_chunk, engine, text, chunk, cancel)] = chunk
+                        if not pending:
+                            break
+                        finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+                        for future in finished:
+                            chunk = pending.pop(future)
+                            try:
+                                checksum = future.result()
+                            except Exception as exc:
+                                if failure is None:
+                                    failure = exc
+                                continue
+                            state["chunks"][chunk.name] = checksum
+                            write_json(manifest_path, state)
+                            completed += 1
+                            progress(completed, total, f"{chapter.title} · 已完成 {completed}/{total} 段")
+                check_cancel(cancel)
+                if failure is not None:
+                    raise failure
+            if pause.is_set():
+                raise Paused()
             progress(completed, total, f"正在合并：{chapter.title}")
             merge_audio(paths, output, cancel, ffmpeg)
             state["output_sha256"] = file_digest(output)
             write_json(manifest_path, state)
             results.append(output)
-        finally:
-            lock.unlink(missing_ok=True)
     progress(total, total, f"完成，共 {len(results)} 个章节 MP3")
     return results
